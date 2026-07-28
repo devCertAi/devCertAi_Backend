@@ -404,6 +404,7 @@ model JobPosting {
   applicationDeadline DateTime?
 
   manualMode       Boolean @default(false)
+  pipelineStarted  Boolean @default(false)
   hiringCreditUsed Boolean @default(false)
 
   scoringWeights   Json?

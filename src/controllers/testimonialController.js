@@ -1,5 +1,4 @@
-const { PrismaClient } = require('@prisma/client')
-const prisma = new PrismaClient()
+const prisma = require('../config/database')
 
 // GET /api/testimonials — public, returns active testimonials ordered by `order`
 const getTestimonials = async (req, res) => {
