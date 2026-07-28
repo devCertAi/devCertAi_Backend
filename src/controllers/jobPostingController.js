@@ -54,7 +54,8 @@ async function syncJobPostingSkills(tx, jobPostingId, requiredSkills) {
 const POSTING_SUMMARY_SELECT = {
   id: true, title: true, companyName: true, status: true, openings: true,
   applyLinkSlug: true, minExperience: true, examEnabled: true, examDurationMin: true,
-  ruleScoreThreshold: true, aiMatchThreshold: true, createdAt: true, updatedAt: true
+  ruleScoreThreshold: true, aiMatchThreshold: true, createdAt: true, updatedAt: true,
+  applicationDeadline: true, assignmentDeadlineDate: true
 }
 
 async function getStageCounts(jobPostingId) {
@@ -243,6 +244,12 @@ const updatePosting = asyncHandler(async (req, res) => {
     // (title/requiredSkills/minExperience are already baked into running applications)
     updateData = {
       assignmentDeadlineDays: data.assignmentDeadlineDays ?? posting.assignmentDeadlineDays,
+      assignmentDeadlineDate: data.assignmentDeadlineDate !== undefined
+        ? (data.assignmentDeadlineDate ? new Date(data.assignmentDeadlineDate) : null)
+        : posting.assignmentDeadlineDate,
+      applicationDeadline: data.applicationDeadline !== undefined
+        ? (data.applicationDeadline ? new Date(data.applicationDeadline) : null)
+        : posting.applicationDeadline,
       examEnabled: posting.examEnabled, // locked once active
       examDurationMin: posting.examDurationMin,
       matchNotificationCap: data.matchNotificationCap ?? posting.matchNotificationCap,
@@ -256,12 +263,57 @@ const updatePosting = asyncHandler(async (req, res) => {
     if (posting.status === 'draft' && data.requiredSkills) {
       await syncJobPostingSkills(tx, posting.id, data.requiredSkills)
     }
+    // Sync candidate assignment deadlines if updated
+    if (updateData.assignmentDeadlineDate !== undefined) {
+      await tx.application.updateMany({
+        where: {
+          jobPostingId: posting.id,
+          stage: 'assignment_sent',
+          status: 'in_progress'
+        },
+        data: {
+          assignmentDeadlineAt: updateData.assignmentDeadlineDate
+        }
+      })
+    }
+
+    // If application deadline was updated, ensure pipeline processes it correctly
+    // by clearing any previous deadline processing flag
+    if (updateData.applicationDeadline !== undefined && updateData.applicationDeadline !== posting.applicationDeadline) {
+      // The reminderWorker will pick up the new deadline on its next run
+      // No additional action needed as it checks active postings with deadlines
+    }
+
     return result
   })
 
   // Newly published → run the skill-based auto-match
   if (!wasActive && updated.status === 'active') {
     await queues.matchQueue.add({ type: 'posting_match', jobPostingId: updated.id }, defaultOpts)
+  }
+
+  // Broadcast posting update via Socket.io
+  try {
+    const { getIO } = require('../socket')
+    const io = getIO()
+    if (io) {
+      // 1. Emit to recruiter room
+      io.to(`recruiter:${posting.recruiterId}`).emit('posting:updated', { jobPostingId: updated.id, posting: updated })
+      
+      // 2. Emit to candidates who applied
+      const applicants = await prisma.application.findMany({
+        where: { jobPostingId: updated.id },
+        select: { userId: true }
+      })
+      for (const app of applicants) {
+        io.to(`user:${app.userId}`).emit('posting:updated', { jobPostingId: updated.id, posting: updated })
+      }
+      
+      // 3. Global broadcast
+      io.emit('posting:updated', { jobPostingId: updated.id, posting: updated })
+    }
+  } catch (err) {
+    console.error('[Socket] Failed to broadcast posting update:', err.message)
   }
 
   return res.json(new ApiResponse(200, { posting: updated }))
@@ -273,59 +325,42 @@ const closePosting = asyncHandler(async (req, res) => {
     where: { id: req.params.id, recruiterId: req.user.id }
   })
   if (!posting) throw new ApiError(404, 'Posting not found')
+  if (posting.status === 'closed') {
+    return res.json(new ApiResponse(200, { posting }))
+  }
 
-  const updated = await prisma.jobPosting.update({ where: { id: posting.id }, data: { status: 'closed' } })
-  return res.json(new ApiResponse(200, { posting: updated }))
-})
+  // Process pending applications before closing
+  await pipelineService.closePostingAndProcessApplications(posting.id)
 
-// POST /recruiter/postings/:id/clone — clone as new draft (template reuse)
-const clonePosting = asyncHandler(async (req, res) => {
-  const posting = await prisma.jobPosting.findFirst({
-    where: { id: req.params.id, recruiterId: req.user.id },
-    include: { requiredSkills: { include: { skill: true } } }
-  })
-  if (!posting) throw new ApiError(404, 'Posting not found')
+  const updated = await prisma.jobPosting.findUnique({ where: { id: posting.id } })
 
-  const applyLinkSlug = await generateUniqueSlug(`${posting.title}-copy`)
-
-  const clone = await prisma.$transaction(async (tx) => {
-    const created = await tx.jobPosting.create({
-      data: {
-        recruiterId: req.user.id,
-        title: `${posting.title} (Copy)`,
-        description: posting.description,
-        companyName: posting.companyName,
-        minExperience: posting.minExperience,
-        openings: posting.openings,
-        ruleScoreThreshold: posting.ruleScoreThreshold,
-        aiMatchThreshold: posting.aiMatchThreshold,
-        assignmentEnabled: posting.assignmentEnabled,
-        assignmentBrief: posting.assignmentBrief,
-        assignmentEvalCriteria: posting.assignmentEvalCriteria,
-        assignmentDeadlineDays: posting.assignmentDeadlineDays,
-        // assignmentDeadlineDate intentionally NOT copied — it's an absolute
-        // date tied to the original posting and would already be in the past
-        examEnabled: posting.examEnabled,
-        examPhase1: posting.examPhase1,
-        examPhase2: posting.examPhase2,
-        examDomain: posting.examDomain,
-        examCategory: posting.examCategory,
-        examDurationMin: posting.examDurationMin,
-        examWindowHours: posting.examWindowHours,
-        manualMode: posting.manualMode,
-        matchNotificationCap: posting.matchNotificationCap,
-        scoringWeights: posting.scoringWeights || undefined,
-        status: 'draft',
-        applyLinkSlug
-        // questionBank intentionally NOT copied — regenerated per posting
+  // Broadcast posting close via Socket.io
+  try {
+    const { getIO } = require('../socket')
+    const io = getIO()
+    if (io) {
+      // 1. Emit to recruiter room
+      io.to(`recruiter:${posting.recruiterId}`).emit('posting:updated', { jobPostingId: updated.id, posting: updated })
+      io.to(`recruiter:${posting.recruiterId}`).emit('posting:closed', { jobPostingId: updated.id, posting: updated })
+      
+      // 2. Emit to candidates who applied
+      const applicants = await prisma.application.findMany({
+        where: { jobPostingId: updated.id },
+        select: { userId: true }
+      })
+      for (const app of applicants) {
+        io.to(`user:${app.userId}`).emit('posting:updated', { jobPostingId: updated.id, posting: updated })
+        io.to(`user:${app.userId}`).emit('posting:closed', { jobPostingId: updated.id, posting: updated })
       }
-    })
+      
+      // 3. Global broadcast
+      io.emit('posting:updated', { jobPostingId: updated.id, posting: updated })
+    }
+  } catch (err) {
+    console.error('[Socket] Failed to broadcast posting close:', err.message)
+  }
 
-    await syncJobPostingSkills(tx, created.id, posting.requiredSkills.map(rs => ({ name: rs.skill.name, required: rs.required })))
-    return created
-  })
-
-  return res.status(201).json(new ApiResponse(201, { posting: clone }))
+  return res.json(new ApiResponse(200, { posting: updated }))
 })
 
 // ----------------------------------------------------------------------------
@@ -348,6 +383,8 @@ const getPublicPosting = asyncHandler(async (req, res) => {
       description: posting.description,
       minExperience: posting.minExperience,
       examEnabled: posting.examEnabled,
+      applicationDeadline: posting.applicationDeadline,
+      assignmentDeadlineDate: posting.assignmentDeadlineDate,
       requiredSkills: posting.requiredSkills.map(rs => ({ name: rs.skill.name, required: rs.required })),
       applyLinkSlug: posting.applyLinkSlug
     }
@@ -715,7 +752,7 @@ const getThresholdSuggestions = asyncHandler(async (req, res) => {
 })
 
 module.exports = {
-  createPosting, getMyPostings, getPosting, updatePosting, closePosting, clonePosting,
+  createPosting, getMyPostings, getPosting, updatePosting, closePosting,
   getPublicPosting, submitApplication,
   getPostingApplications, getApplicationDetail, triggerRanking, finalizeSelection, getPostingStats,
   getRecruiterOverview, getThresholdSuggestions

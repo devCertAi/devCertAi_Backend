@@ -18,6 +18,7 @@ const asyncHandler = require('../utils/asyncHandler')
 const queues = require('../queues')
 const { defaultOpts } = queues
 const pipelineService = require('../services/pipelineService')
+const notificationService = require('../services/notificationService')
 
 // ─── Helper ───────────────────────────────────────────────────────────────────
 
@@ -160,6 +161,24 @@ const sendStageReminder = asyncHandler(async (req, res) => {
     data: { [field]: { increment: 1 } }
   })
 
+  // Create in-app notification for the candidate
+  const titleMap = {
+    assignment_sent: '📝 Assignment reminder',
+    exam_sent: '📋 Assessment reminder',
+    exam_phase2_sent: '📋 Assessment reminder'
+  }
+  const messageMap = {
+    assignment_sent: `Reminder: Complete your assignment for "${application.jobPosting.title}".`,
+    exam_sent: `Reminder: Start your assessment for "${application.jobPosting.title}".`,
+    exam_phase2_sent: `Reminder: Complete Phase 2 of your assessment for "${application.jobPosting.title}".`
+  }
+  await notificationService.create(application.userId, {
+    type: 'assignment_reminder',
+    title: titleMap[application.stage],
+    message: messageMap[application.stage],
+    data: { applicationId: application.id, stage: application.stage }
+  }).catch(() => {})
+
   return res.json(new ApiResponse(200, { message: `Reminder sent to ${application.userId}` }))
 })
 
@@ -168,8 +187,8 @@ const sendStageReminder = asyncHandler(async (req, res) => {
 const sendAssignment = asyncHandler(async (req, res) => {
   const application = await assertOwnership(req.params.id, req.user.id)
 
-  if (!['screened', 'assignment_sent'].includes(application.stage)) {
-    throw new ApiError(400, 'Application must be at screened or assignment_sent stage')
+  if (!['applied', 'screened', 'assignment_sent', 'exam_sent', 'exam_started', 'exam_completed', 'project_evaluated'].includes(application.stage)) {
+    throw new ApiError(400, `Cannot send assignment from stage "${application.stage}"`)
   }
 
   await pipelineService.moveToAssignmentSent(req.params.id)
@@ -182,7 +201,7 @@ const sendAssignment = asyncHandler(async (req, res) => {
 const sendTestLink = asyncHandler(async (req, res) => {
   const application = await assertOwnership(req.params.id, req.user.id)
 
-  const ALLOWED_STAGES = ['screened', 'project_evaluated', 'exam_sent']
+  const ALLOWED_STAGES = ['screened', 'project_evaluated', 'exam_sent', 'exam_completed', 'exam_phase2_completed']
   if (!ALLOWED_STAGES.includes(application.stage)) {
     throw new ApiError(400, `Cannot send exam from stage "${application.stage}"`)
   }
@@ -206,7 +225,7 @@ const getRankedList = asyncHandler(async (req, res) => {
     include: {
       user: {
         select: {
-          id: true, name: true, username: true, email: true, avatar: true,
+          id: true, name: true, username: true, avatar: true,
           skills: { include: { skill: true } }
         }
       }

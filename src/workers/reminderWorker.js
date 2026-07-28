@@ -16,7 +16,7 @@ const cron = require('node-cron')
 const prisma = require('../config/database')
 const queues = require('../queues')
 const { defaultOpts } = queues
-const { processDeadlineApplications } = require('../services/pipelineService')
+const { processDeadlineApplications, processPendingAdvances } = require('../services/pipelineService')
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -32,24 +32,27 @@ async function sendAssignmentReminders(now) {
   })
 
   for (const app of candidates) {
-    const hoursLeft = (app.assignmentDeadlineAt.getTime() - now.getTime()) / (60 * 60 * 1000)
+    try {
+      const hoursLeft = (app.assignmentDeadlineAt.getTime() - now.getTime()) / (60 * 60 * 1000)
 
-    let shouldSend = false
-    if (app.assignmentRemindersSent === 0 && hoursLeft <= 24) shouldSend = true
-    else if (app.assignmentRemindersSent === 1 && hoursLeft <= 2) shouldSend = true
+      let shouldSend = false
+      if (app.assignmentRemindersSent === 0 && hoursLeft <= 24) shouldSend = true
+      else if (app.assignmentRemindersSent === 1 && hoursLeft <= 2) shouldSend = true
 
-    if (!shouldSend) continue
+      if (!shouldSend) continue
 
-    // emailQueue.add is a no-op stub when Redis is down — it logs and returns
-    await queues.emailQueue.add(
-      { type: 'application_status', applicationId: app.id, emailType: 'assignment_reminder', hoursLeft: Math.max(0, Math.round(hoursLeft)) },
-      defaultOpts
-    )
+      await queues.emailQueue.add(
+        { type: 'application_status', applicationId: app.id, emailType: 'assignment_reminder', hoursLeft: Math.max(0, Math.round(hoursLeft)) },
+        defaultOpts
+      )
 
-    await prisma.application.update({
-      where: { id: app.id },
-      data: { assignmentRemindersSent: { increment: 1 } },
-    })
+      await prisma.application.update({
+        where: { id: app.id },
+        data: { assignmentRemindersSent: { increment: 1 } },
+      })
+    } catch (err) {
+      console.error(`[reminderWorker] Failed to send assignment reminder for ${app.id}:`, err.message)
+    }
   }
 }
 
@@ -65,23 +68,27 @@ async function sendExamReminders(now) {
   })
 
   for (const app of candidates) {
-    const hoursLeft = (app.examWindowExpiresAt.getTime() - now.getTime()) / (60 * 60 * 1000)
+    try {
+      const hoursLeft = (app.examWindowExpiresAt.getTime() - now.getTime()) / (60 * 60 * 1000)
 
-    let shouldSend = false
-    if (app.examRemindersSent === 0 && hoursLeft <= 24) shouldSend = true
-    else if (app.examRemindersSent === 1 && hoursLeft <= 2) shouldSend = true
+      let shouldSend = false
+      if (app.examRemindersSent === 0 && hoursLeft <= 24) shouldSend = true
+      else if (app.examRemindersSent === 1 && hoursLeft <= 2) shouldSend = true
 
-    if (!shouldSend) continue
+      if (!shouldSend) continue
 
-    await queues.emailQueue.add(
-      { type: 'application_status', applicationId: app.id, emailType: 'exam_reminder', hoursLeft: Math.max(0, Math.round(hoursLeft)) },
-      defaultOpts
-    )
+      await queues.emailQueue.add(
+        { type: 'application_status', applicationId: app.id, emailType: 'exam_reminder', hoursLeft: Math.max(0, Math.round(hoursLeft)) },
+        defaultOpts
+      )
 
-    await prisma.application.update({
-      where: { id: app.id },
-      data: { examRemindersSent: { increment: 1 } },
-    })
+      await prisma.application.update({
+        where: { id: app.id },
+        data: { examRemindersSent: { increment: 1 } },
+      })
+    } catch (err) {
+      console.error(`[reminderWorker] Failed to send exam reminder for ${app.id}:`, err.message)
+    }
   }
 }
 
@@ -98,20 +105,24 @@ async function autoRejectExpired(now) {
   })
 
   for (const app of expired) {
-    const reason =
-      app.stage === 'assignment_sent'
-        ? 'Assignment deadline missed'
-        : 'Exam window expired without starting/completing the assessment'
+    try {
+      const reason =
+        app.stage === 'assignment_sent'
+          ? 'Assignment deadline missed'
+          : 'Exam window expired without starting/completing the assessment'
 
-    await prisma.application.update({
-      where: { id: app.id },
-      data: { status: 'rejected', rejectionReason: reason },
-    })
+      await prisma.application.update({
+        where: { id: app.id },
+        data: { status: 'rejected', rejectionReason: reason },
+      })
 
-    await queues.emailQueue.add(
-      { type: 'application_status', applicationId: app.id, emailType: 'final_rejected' },
-      defaultOpts
-    )
+      await queues.emailQueue.add(
+        { type: 'application_status', applicationId: app.id, emailType: 'final_rejected' },
+        defaultOpts
+      )
+    } catch (err) {
+      console.error(`[reminderWorker] Failed to auto-reject ${app.id}:`, err.message)
+    }
   }
 }
 
@@ -132,43 +143,54 @@ async function retryStuckPipelineApplications() {
   })
 
   for (const app of stuck) {
-    console.log(`[reminderWorker] Retrying stuck application ${app.id} (was: ${app.pipelineError})`)
-    // Clear the error before retrying
-    await prisma.application.update({
-      where: { id: app.id },
-      data: { pipelineError: null },
-    })
-    // Clear cached question bank on the posting so ensureQuestionBank re-queries
-    const full = await prisma.application.findUnique({
-      where: { id: app.id },
-      select: { jobPostingId: true },
-    })
-    if (full) {
-      await prisma.jobPosting.update({
-        where: { id: full.jobPostingId },
-        data: { questionBank: [] },
+    try {
+      console.log(`[reminderWorker] Retrying stuck application ${app.id} (was: ${app.pipelineError})`)
+      await prisma.application.update({
+        where: { id: app.id },
+        data: { pipelineError: null },
       })
+      const full = await prisma.application.findUnique({
+        where: { id: app.id },
+        select: { jobPostingId: true },
+      })
+      if (full) {
+        await prisma.jobPosting.update({
+          where: { id: full.jobPostingId },
+          data: { questionBank: [] },
+        })
+      }
+      await queues.applicationQueue.add(
+        { applicationId: app.id, action: 'stage1_screen' },
+        defaultOpts
+      )
+    } catch (err) {
+      console.error(`[reminderWorker] Failed to retry stuck app ${app.id}:`, err.message)
     }
-    await queues.applicationQueue.add(
-      { applicationId: app.id, action: 'stage1_screen' },
-      defaultOpts
-    )
   }
 }
 
 // ── main task ────────────────────────────────────────────────────────────────
 
+let running = false
+
 async function runPipelineReminders() {
+  if (running) {
+    console.log('[reminderWorker] Previous run still in progress — skipping')
+    return
+  }
+  running = true
   const now = new Date()
   try {
     await processDeadlineApplications()
+    await processPendingAdvances()
     await retryStuckPipelineApplications()
     await sendAssignmentReminders(now)
     await sendExamReminders(now)
     await autoRejectExpired(now)
   } catch (err) {
-    // Never crash the process — log and wait for next tick
     console.error('[reminderWorker] Error during run:', err.message)
+  } finally {
+    running = false
   }
 }
 

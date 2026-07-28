@@ -15,7 +15,7 @@ queues.applicationQueue.process(CONCURRENCY, async (job) => {
       await pipelineService.runStage1Screening(applicationId)
       break
 
-    case 'stage2_ai_match':``
+    case 'stage2_ai_match':
       await pipelineService.runStage2AIMatch(applicationId)
       break
 

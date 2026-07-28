@@ -94,9 +94,7 @@ async function notifyStudent(userId, { type, title, message, data = {} }) {
 }
 
 async function notifyRecruiter(recruiterId, { type, title, message, data = {} }) {
-  await prisma.recruiterNotification.create({
-    data: { recruiterId, type, title, message, data }
-  }).catch(() => {})
+  await notificationService.create(recruiterId, { type, title, message, data }, { isRecruiter: true }).catch(() => {})
 }
 
 // Remind recruiter of pending manual action
@@ -132,6 +130,11 @@ async function createApplication({ jobPostingId, userId, resumeUrl, coverNote })
   // Block applications after deadline has passed
   if (jobPosting.applicationDeadline && new Date(jobPosting.applicationDeadline) <= new Date()) {
     throw new Error('The application deadline for this posting has passed. No new applications are being accepted.')
+  }
+
+  // Block applications for closed postings
+  if (jobPosting.status === 'closed') {
+    throw new Error('This job posting is closed and no longer accepting applications.')
   }
 
   const existing = await prisma.application.findUnique({
@@ -187,6 +190,20 @@ async function createApplication({ jobPostingId, userId, resumeUrl, coverNote })
     await queues.applicationQueue.add({ applicationId: application.id, action: 'stage1_screen' }, defaultOpts)
   } catch {}
 
+  // Notify recruiter of new application in real-time
+  try {
+    const { getIO } = require('../socket')
+    const io = getIO()
+    if (io) {
+      io.to(`recruiter:${jobPosting.recruiterId}`).emit('application:received', { 
+        applicationId: application.id, 
+        jobPostingId: jobPosting.id,
+        userId: userId 
+      })
+      io.to(`recruiter:${jobPosting.recruiterId}`).emit('posting:updated', { jobPostingId: jobPosting.id })
+    }
+  } catch {}
+
   return application
 }
 
@@ -231,16 +248,248 @@ async function processDeadlineApplications() {
         stage: 'applied'
       }
     })
+
+    let allEnqueued = true
     for (const app of pendingApps) {
       try {
         await queues.applicationQueue.add({ applicationId: app.id, action: 'stage1_screen' }, defaultOpts)
-      } catch {}
+      } catch (err) {
+        console.error(`[Pipeline] Failed to enqueue screening for app ${app.id}:`, err.message)
+        allEnqueued = false
+      }
     }
-    // Clear deadline after processing
-    await prisma.jobPosting.update({
-      where: { id: posting.id },
-      data: { applicationDeadline: null }
+    // Only clear deadline if all apps were enqueued (or none pending)
+    if (allEnqueued || pendingApps.length === 0) {
+      await prisma.jobPosting.update({
+        where: { id: posting.id },
+        data: { applicationDeadline: null }
+      })
+      
+      // Notify recruiter that deadline has passed and pipeline started
+      try {
+        await notifyRecruiter(posting.recruiterId, {
+          type: 'deadline_passed',
+          title: `⏰ Deadline passed: ${posting.title}`,
+          message: `Application deadline has passed. Pipeline processing started for ${pendingApps.length} application(s).`,
+          data: { jobPostingId: posting.id, applicationsProcessed: pendingApps.length }
+        })
+      } catch (err) {
+        console.error(`[Pipeline] Failed to notify recruiter about deadline:`, err.message)
+      }
+    }
+  }
+}
+
+// ─── Auto-advance stuck applications ──────────────────────────────────────────
+
+async function processPendingAdvances() {
+  const now = new Date()
+  console.log(`[Pipeline] Starting auto-advance check at ${now.toISOString()}`)
+
+  // 1. Auto-advance apps stuck at 'screened' in non-manual mode
+  //    (advanceAfterScreening failed silently, e.g. exam creation error)
+  const stuckScreened = await prisma.application.findMany({
+    where: {
+      stage: 'screened',
+      status: 'in_progress',
+      jobPosting: { status: 'active', manualMode: false }
+    },
+    select: { id: true, jobPostingId: true }
+  })
+
+  console.log(`[Pipeline] Found ${stuckScreened.length} stuck applications at 'screened' stage`)
+  for (const app of stuckScreened) {
+    try {
+      console.log(`[Pipeline] Auto-advancing app ${app.id} from screened`)
+      await advanceAfterScreening(app.id)
+    } catch (err) {
+      console.error(`[Pipeline] Auto-advance failed for app ${app.id}:`, err.message)
+    }
+  }
+
+  // 2. Auto-advance apps stuck at 'project_evaluated' in non-manual mode
+  const stuckProjectEval = await prisma.application.findMany({
+    where: {
+      stage: 'project_evaluated',
+      status: 'in_progress',
+      jobPosting: { status: 'active', manualMode: false }
+    },
+    select: { id: true }
+  })
+
+  console.log(`[Pipeline] Found ${stuckProjectEval.length} stuck applications at 'project_evaluated' stage`)
+  for (const app of stuckProjectEval) {
+    try {
+      const full = await loadApplicationFull(app.id)
+      if (!full) continue
+      console.log(`[Pipeline] Auto-advancing app ${app.id} from project_evaluated`)
+      if (full.jobPosting.examEnabled) {
+        await moveToExamPhase1Sent(app.id)
+      } else {
+        await markReadyForRanking(app.id)
+      }
+    } catch (err) {
+      console.error(`[Pipeline] Auto-advance from project_evaluated failed for app ${app.id}:`, err.message)
+    }
+  }
+
+  // 3. Auto-advance apps stuck at 'exam_completed' in non-manual mode
+  const stuckExamCompleted = await prisma.application.findMany({
+    where: {
+      stage: 'exam_completed',
+      status: 'in_progress',
+      jobPosting: { status: 'active', manualMode: false }
+    },
+    select: { id: true }
+  })
+
+  console.log(`[Pipeline] Found ${stuckExamCompleted.length} stuck applications at 'exam_completed' stage`)
+  for (const app of stuckExamCompleted) {
+    try {
+      const full = await loadApplicationFull(app.id)
+      if (!full) continue
+      console.log(`[Pipeline] Auto-advancing app ${app.id} from exam_completed`)
+      if (full.jobPosting.examPhase2 && full.projectId) {
+        await moveToExamPhase2Sent(app.id)
+      } else {
+        await markReadyForRanking(app.id)
+      }
+    } catch (err) {
+      console.error(`[Pipeline] Auto-advance from exam_completed failed for app ${app.id}:`, err.message)
+    }
+  }
+
+  // 4. Auto-advance apps stuck at 'exam_phase2_completed' in non-manual mode
+  const stuckPhase2 = await prisma.application.findMany({
+    where: {
+      stage: 'exam_phase2_completed',
+      status: 'in_progress',
+      jobPosting: { status: 'active', manualMode: false }
+    },
+    select: { id: true }
+  })
+
+  console.log(`[Pipeline] Found ${stuckPhase2.length} stuck applications at 'exam_phase2_completed' stage`)
+  for (const app of stuckPhase2) {
+    try {
+      console.log(`[Pipeline] Auto-advancing app ${app.id} from exam_phase2_completed`)
+      await markReadyForRanking(app.id)
+    } catch (err) {
+      console.error(`[Pipeline] Auto-advance from exam_phase2_completed failed for app ${app.id}:`, err.message)
+    }
+  }
+  
+  console.log(`[Pipeline] Auto-advance check completed`)
+}
+
+// ─── Close posting — process pending applications first ───────────────────────
+
+async function closePostingAndProcessApplications(jobPostingId) {
+  const posting = await prisma.jobPosting.findUnique({ where: { id: jobPostingId } })
+  if (!posting) return
+
+  console.log(`[Pipeline] Closing posting ${jobPostingId} - processing pending applications`)
+
+  // 1. Process any pending 'applied' apps through screening
+  const pendingApplied = await prisma.application.findMany({
+    where: { jobPostingId, stage: 'applied' }
+  })
+  console.log(`[Pipeline] Found ${pendingApplied.length} pending applications to screen`)
+  
+  for (const app of pendingApplied) {
+    try {
+      await queues.applicationQueue.add({ applicationId: app.id, action: 'stage1_screen' }, defaultOpts)
+    } catch (err) {
+      console.error(`[Pipeline] Failed to enqueue screening on close for app ${app.id}:`, err.message)
+    }
+  }
+
+  // 2. Auto-advance stuck 'screened' apps
+  const stuckScreened = await prisma.application.findMany({
+    where: { jobPostingId, stage: 'screened', status: 'in_progress' }
+  })
+  console.log(`[Pipeline] Found ${stuckScreened.length} stuck screened applications`)
+  
+  for (const app of stuckScreened) {
+    try {
+      await advanceAfterScreening(app.id)
+    } catch (err) {
+      console.error(`[Pipeline] Failed to advance screened app on close ${app.id}:`, err.message)
+    }
+  }
+
+  // 3. Auto-advance stuck 'project_evaluated' apps
+  const stuckProject = await prisma.application.findMany({
+    where: { jobPostingId, stage: 'project_evaluated', status: 'in_progress' }
+  })
+  console.log(`[Pipeline] Found ${stuckProject.length} stuck project_evaluated applications`)
+  
+  for (const app of stuckProject) {
+    try {
+      const full = await loadApplicationFull(app.id)
+      if (!full) continue
+      if (full.jobPosting.examEnabled) {
+        await moveToExamPhase1Sent(app.id)
+      } else {
+        await markReadyForRanking(app.id)
+      }
+    } catch (err) {
+      console.error(`[Pipeline] Failed to advance project_evaluated app on close ${app.id}:`, err.message)
+    }
+  }
+
+  // 4. Auto-advance stuck 'exam_completed' apps
+  const stuckExam = await prisma.application.findMany({
+    where: { jobPostingId, stage: 'exam_completed', status: 'in_progress' }
+  })
+  console.log(`[Pipeline] Found ${stuckExam.length} stuck exam_completed applications`)
+  
+  for (const app of stuckExam) {
+    try {
+      const full = await loadApplicationFull(app.id)
+      if (!full) continue
+      if (full.jobPosting.examPhase2 && full.projectId) {
+        await moveToExamPhase2Sent(app.id)
+      } else {
+        await markReadyForRanking(app.id)
+      }
+    } catch (err) {
+      console.error(`[Pipeline] Failed to advance exam_completed app on close ${app.id}:`, err.message)
+    }
+  }
+
+  // 5. Auto-advance stuck 'exam_phase2_completed' apps
+  const stuckPhase2 = await prisma.application.findMany({
+    where: { jobPostingId, stage: 'exam_phase2_completed', status: 'in_progress' }
+  })
+  console.log(`[Pipeline] Found ${stuckPhase2.length} stuck exam_phase2_completed applications`)
+  
+  for (const app of stuckPhase2) {
+    try {
+      await markReadyForRanking(app.id)
+    } catch (err) {
+      console.error(`[Pipeline] Failed to advance phase2 app on close ${app.id}:`, err.message)
+    }
+  }
+
+  // 6. Mark as closed
+  await prisma.jobPosting.update({
+    where: { id: jobPostingId },
+    data: { status: 'closed' }
+  })
+  
+  console.log(`[Pipeline] Posting ${jobPostingId} closed successfully`)
+  
+  // Notify recruiter about closure
+  try {
+    await notifyRecruiter(posting.recruiterId, {
+      type: 'posting_closed',
+      title: `🔒 Job closed: ${posting.title}`,
+      message: `Your job posting has been closed and all pending applications have been processed.`,
+      data: { jobPostingId: posting.id }
     })
+  } catch (err) {
+    console.error(`[Pipeline] Failed to notify recruiter about posting closure:`, err.message)
   }
 }
 
@@ -945,9 +1194,14 @@ async function manualAdvanceStage(applicationId, recruiterId, { targetStage, not
   if (!application) throw new Error('Application not found')
   if (application.jobPosting.recruiterId !== recruiterId) throw new Error('Not authorized')
   if (!application.jobPosting.manualMode) throw new Error('This posting is not in manual mode')
+  if (['selected', 'rejected'].includes(application.status)) {
+    throw new Error('Application is already finalized')
+  }
 
   const jp = application.jobPosting
   const currentStage = application.stage
+
+  console.log(`[Pipeline] Manual advance requested for app ${applicationId} from stage ${currentStage}`)
 
   const STAGE_FLOW = {
     screened: async () => {
@@ -999,6 +1253,7 @@ async function manualAdvanceStage(applicationId, recruiterId, { targetStage, not
   if (!handler) throw new Error(`No manual advance defined from stage "${currentStage}"`)
 
   await handler()
+  console.log(`[Pipeline] Manual advance completed for app ${applicationId}`)
 
   // Notify student that recruiter took action
   await notifyStudent(application.userId, {
@@ -1007,6 +1262,18 @@ async function manualAdvanceStage(applicationId, recruiterId, { targetStage, not
     message: `Recruiter has reviewed your application for "${jp.title}" and moved it to the next stage.`,
     data: { applicationId, fromStage: currentStage }
   })
+  
+  // Notify recruiter via socket
+  try {
+    const { getIO } = require('../socket')
+    const io = getIO()
+    if (io) {
+      io.to(`recruiter:${recruiterId}`).emit('application:updated', { applicationId })
+      io.to(`recruiter:${recruiterId}`).emit('posting:updated', { jobPostingId: jp.id })
+    }
+  } catch (err) {
+    console.error('[Socket] Failed to broadcast manual advance:', err.message)
+  }
 }
 
 /**
@@ -1019,6 +1286,8 @@ async function manualRejectCandidate(applicationId, recruiterId, { reason } = {}
   if (['selected', 'rejected'].includes(application.status)) throw new Error('Already finalized')
 
   const rejectionReason = reason || 'Does not meet requirements for this role.'
+
+  console.log(`[Pipeline] Manual reject for app ${applicationId}: ${rejectionReason}`)
 
   await prisma.application.update({
     where: { id: applicationId },
@@ -1033,6 +1302,18 @@ async function manualRejectCandidate(applicationId, recruiterId, { reason } = {}
     message: `Your application for "${application.jobPosting.title}" was not selected at this time. ${rejectionReason}`,
     data: { applicationId, reason: rejectionReason }
   })
+  
+  // Notify recruiter via socket
+  try {
+    const { getIO } = require('../socket')
+    const io = getIO()
+    if (io) {
+      io.to(`recruiter:${recruiterId}`).emit('application:updated', { applicationId })
+      io.to(`recruiter:${recruiterId}`).emit('posting:updated', { jobPostingId: application.jobPosting.id })
+    }
+  } catch (err) {
+    console.error('[Socket] Failed to broadcast manual reject:', err.message)
+  }
 }
 
 // ─── Ranking ──────────────────────────────────────────────────────────────────
@@ -1343,6 +1624,8 @@ module.exports = {
   consumeHiringCredit,
   sendRecruiterStageReminder,
   processDeadlineApplications,
+  processPendingAdvances,
+  closePostingAndProcessApplications,
   notifyStudent,
   notifyRecruiter
 }
