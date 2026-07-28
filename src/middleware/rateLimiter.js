@@ -2,7 +2,7 @@ const rateLimit = require('express-rate-limit')
 
 const globalLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100,
+  max: process.env.NODE_ENV === 'development' ? 1000 : 100,
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, message: 'Too many requests, please try again later.' },
@@ -14,7 +14,7 @@ const globalLimiter = rateLimit({
 
 const authLimiter = rateLimit({
   windowMs: 60 * 1000, // 1 minute
-  max: 10,
+  max: process.env.NODE_ENV === 'development' ? 100 : 10,
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, message: 'Too many auth attempts, please wait.' }
@@ -57,4 +57,14 @@ const sizeEstimateLimiter = rateLimit({
   message: { success: false, message: 'Too many size checks, please wait a moment.' }
 })
 
-module.exports = { globalLimiter, authLimiter, evalLimiter, examLimiter, sizeEstimateLimiter }
+// Recruiter pipeline actions — generous but bounded to prevent abuse.
+// Covers send-assignment, send-test, hire, reject, advance, etc.
+const recruiterLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: process.env.NODE_ENV === 'development' ? 120 : 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many requests, please slow down.' }
+})
+
+module.exports = { globalLimiter, authLimiter, evalLimiter, examLimiter, sizeEstimateLimiter, recruiterLimiter }

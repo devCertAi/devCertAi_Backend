@@ -149,7 +149,7 @@ const submitAssignmentSchema = z.object({
 })
 
 const manualAdvanceSchema = z.object({
-  targetStage: z.string().optional(),
+  targetStage: z.enum(['selected']).optional(),
   note:        z.string().max(1000).optional()
 })
 

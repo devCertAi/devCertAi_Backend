@@ -6,6 +6,12 @@
 
 const { z } = require('zod')
 
+const urlField = z.string().optional().or(z.literal('')).transform(v => {
+  if (!v || v === '') return ''
+  if (!/^https?:\/\//i.test(v)) return `https://${v}`
+  return v
+}).pipe(z.string().url().or(z.literal('')))
+
 // ── Register Step 1 ───────────────────────────────────────────────────────────
 const recruiterRegisterSendOtpSchema = z.object({
   name: z.string().min(2, 'Name must be at least 2 characters').max(100),
@@ -16,7 +22,7 @@ const recruiterRegisterSendOtpSchema = z.object({
     .regex(/[A-Z]/, 'Must contain at least one uppercase letter')
     .regex(/[0-9]/, 'Must contain at least one number'),
   companyName: z.string().min(2, 'Company name must be at least 2 characters').max(100),
-  companyWebsite: z.string().url('Enter a valid URL (e.g. https://acme.com)').optional().or(z.literal('')),
+  companyWebsite: urlField,
   industry: z.string().max(50).optional(),
 })
 
