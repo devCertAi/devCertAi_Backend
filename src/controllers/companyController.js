@@ -6,6 +6,9 @@ const notificationService = require('../services/notificationService')
 
 // GET /companies/me — null if the recruiter hasn't created one yet (not an error)
 const getMyCompany = asyncHandler(async (req, res) => {
+  if (req.user.role !== 'recruiter') {
+    return res.json(new ApiResponse(200, { company: null }))
+  }
   const company = await prisma.company.findUnique({ where: { recruiterId: req.user.id } })
   return res.json(new ApiResponse(200, { company }))
 })
@@ -14,7 +17,10 @@ const getMyCompany = asyncHandler(async (req, res) => {
 // returns the existing one rather than erroring, since the schema only allows
 // one company per recruiter today.
 const createCompany = asyncHandler(async (req, res) => {
- 
+  if (req.user.role !== 'recruiter') {
+    throw new ApiError(403, 'Only recruiters can manage company profiles')
+  }
+
   const existing = await prisma.company.findUnique({ where: { recruiterId: req.user.id } })
   if (existing) {
     return res.json(new ApiResponse(200, { company: existing }, 'You already have a company'))
@@ -30,6 +36,10 @@ const createCompany = asyncHandler(async (req, res) => {
 
 // PUT /companies/me
 const updateCompany = asyncHandler(async (req, res) => {
+  if (req.user.role !== 'recruiter') {
+    throw new ApiError(403, 'Only recruiters can manage company profiles')
+  }
+
   const existing = await prisma.company.findUnique({ where: { recruiterId: req.user.id } })
   if (!existing) throw new ApiError(404, 'Create your company first')
 
@@ -51,6 +61,10 @@ const updateCompany = asyncHandler(async (req, res) => {
 
 // POST /companies/me/submit-verification — recruiter submits their company for admin review.
 const submitForVerification = asyncHandler(async (req, res) => {
+  if (req.user.role !== 'recruiter') {
+    throw new ApiError(403, 'Only recruiters can manage company profiles')
+  }
+
   const company = await prisma.company.findUnique({ where: { recruiterId: req.user.id } })
   if (!company) throw new ApiError(404, 'Create your company before submitting it for verification')
 
@@ -62,12 +76,13 @@ const submitForVerification = asyncHandler(async (req, res) => {
   }
 
   const { verificationDocUrl } = req.body
+
   const updated = await prisma.company.update({
     where: { recruiterId: req.user.id },
     data: {
       verificationStatus: 'pending',
       verificationDocUrl: verificationDocUrl || company.verificationDocUrl,
-      verificationNote: null
+      verificationNote: null,
     }
   })
 

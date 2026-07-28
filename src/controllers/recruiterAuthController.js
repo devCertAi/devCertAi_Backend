@@ -74,20 +74,6 @@ async function storeOtp(purpose, email, otp) {
 }
 
 async function verifyOtp(purpose, email, inputOtp) {
-  // Dev-only bypass: lets you skip real OTP delivery while testing locally.
-  // Requires BOTH conditions so it can never accidentally go live:
-  //   - NODE_ENV is not 'production'
-  //   - DEV_OTP_BYPASS=true is explicitly set in your local .env
-  // Enter "000000" as the OTP on the recruiter login/register screen to use it.
-  if (
-    process.env.NODE_ENV !== 'production' &&
-    process.env.DEV_OTP_BYPASS === 'true' &&
-    inputOtp === '000000'
-  ) {
-    console.warn(`[DEV_OTP_BYPASS] Skipped real OTP check for ${purpose}:${email}`)
-    return
-  }
-
   const key = otpKey(purpose, email)
   const raw = await safeRedis.get(key)
 
@@ -172,7 +158,7 @@ const registerVerifyOtp = asyncHandler(async (req, res) => {
 
   const recruiter = await prisma.$transaction(async (tx) => {
     const r = await tx.recruiter.create({ data: { name, email, password: hashedPassword, isEmailVerified: true } })
-    await tx.company.create({ data: { recruiterId: r.id, name: companyName, website: companyWebsite || null, industry: industry || null, verificationStatus: 'unverified' } })
+    await tx.company.create({ data: { recruiterId: r.id, name: companyName || `${name}'s Company`, website: companyWebsite || null, industry: industry || null, verificationStatus: 'unverified' } })
     return r
   })
 
