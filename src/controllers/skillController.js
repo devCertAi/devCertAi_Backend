@@ -17,16 +17,24 @@ const searchSkills = asyncHandler(async (req, res) => {
   const cacheKey = `skills:search:${lower}`
 
   // 1. Cache hit — null when Redis is down, no try/catch needed
-  const cached = await safeRedis.get(cacheKey)
-  if (cached) return res.json(new ApiResponse(200, { skills: JSON.parse(cached) }))
+  try {
+    const cached = await safeRedis.get(cacheKey)
+    if (cached) return res.json(new ApiResponse(200, { skills: JSON.parse(cached) }))
+  } catch {}
 
   // 2. DB query (always runs when Redis is unavailable)
-  const raw = await prisma.skill.findMany({
-    where: { name: { contains: q, mode: 'insensitive' } },
-    orderBy: { name: 'asc' },
-    take: 20,
-    select: { id: true, name: true },
-  })
+  let raw = []
+  try {
+    raw = await prisma.skill.findMany({
+      where: { name: { contains: q, mode: 'insensitive' } },
+      orderBy: { name: 'asc' },
+      take: 20,
+      select: { id: true, name: true },
+    })
+  } catch (err) {
+    console.error('[searchSkills] DB error:', err.message)
+    return res.json(new ApiResponse(200, { skills: [] }))
+  }
 
   // 3. Rank: exact → starts-with → contains
   const skills = raw
@@ -44,7 +52,9 @@ const searchSkills = asyncHandler(async (req, res) => {
     .slice(0, 10)
 
   // 4. Best-effort cache write — silently skipped if Redis is down
-  await safeRedis.set(cacheKey, JSON.stringify(skills), 'EX', 3600)
+  try {
+    await safeRedis.set(cacheKey, JSON.stringify(skills), 'EX', 3600)
+  } catch {}
 
   return res.json(new ApiResponse(200, { skills }))
 })

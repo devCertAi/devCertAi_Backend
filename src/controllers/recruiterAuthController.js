@@ -172,7 +172,7 @@ const registerVerifyOtp = asyncHandler(async (req, res) => {
 
   const recruiter = await prisma.$transaction(async (tx) => {
     const r = await tx.recruiter.create({ data: { name, email, password: hashedPassword, isEmailVerified: true } })
-    await tx.company.create({ data: { recruiterId: r.id, name: companyName, website: companyWebsite || null, industry: industry || null, verificationStatus: 'unverified' } })
+    await tx.company.create({ data: { recruiterId: r.id, name: companyName || `${name}'s Company`, website: companyWebsite || null, industry: industry || null, verificationStatus: 'unverified' } })
     return r
   })
 

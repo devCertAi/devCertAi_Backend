@@ -357,20 +357,4 @@ const validateGithub = asyncHandler(async (req, res) => {
   return res.json(new ApiResponse(200, validation))
 })
 
-module.exports = { submitProject, getUserProjects, getProject, getProjectReport, reEvaluate, deleteProject: asyncHandler(async (req, res) => {
-    const project = await prisma.project.findUnique({
-      where: { id: req.params.id }
-    })
-
-    if (!project) throw new ApiError(404, 'Project not found')
-    if (project.userId !== req.user.id) throw new ApiError(403, 'Not authorized')
-
-    // Delete from Cloudinary if file exists
-    if (project.cloudinaryId) {
-      await deleteFile(project.cloudinaryId)
-    }
-
-    await prisma.project.delete({ where: { id: req.params.id } })
-
-    return res.json(new ApiResponse(200, {}, 'Project deleted'))
-  }), validateGithub, estimateSize, upload }
+module.exports = { submitProject, getUserProjects, getProject, getProjectReport, reEvaluate, deleteProject, validateGithub, estimateSize, upload }

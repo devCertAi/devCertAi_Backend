@@ -11,10 +11,11 @@ const express = require('express')
 const router = express.Router()
 const validate = require('../middleware/validate')
 const recruiterAuth = require('../middleware/recruiterAuth')
+const { recruiterLimiter } = require('../middleware/rateLimiter')
 const { createJobPostingSchema, updateJobPostingSchema, manualAdvanceSchema, manualRejectSchema, sendReminderSchema, finalizeSelectionSchema } = require('../validators/pipelineValidators')
 
 const {
-  createPosting, getMyPostings, getPosting, updatePosting, closePosting, clonePosting,
+  createPosting, getMyPostings, getPosting, updatePosting, closePosting,
   getPostingApplications, getApplicationDetail, triggerRanking, finalizeSelection, getPostingStats,
   getRecruiterOverview, getThresholdSuggestions
 } = require('../controllers/jobPostingController')
@@ -27,6 +28,7 @@ const {
 } = require('../controllers/hireController')
 
 router.use(recruiterAuth)
+router.use(recruiterLimiter)
 
 // ── Overview ──────────────────────────────────────────────────────────────────
 router.get('/overview', getRecruiterOverview)
@@ -40,7 +42,6 @@ router.get('/postings',          getMyPostings)
 router.get('/postings/:id',      getPosting)
 router.patch('/postings/:id',    validate(updateJobPostingSchema), updatePosting)
 router.patch('/postings/:id/close', closePosting)
-router.post('/postings/:id/clone',  clonePosting)
 
 // ── Per-posting analytics ─────────────────────────────────────────────────────
 router.get('/postings/:id/applications',          getPostingApplications)

@@ -97,7 +97,7 @@ function computeCompleteness(user, detail, skills = []) {
 
   return {
     percentage: earned,
-    isComplete: earned >= 70, // 70% = minimum to apply (same as Internshala)
+    isComplete: earned >= 50, // lowered for local dev (original: 70)
     sections,
     missingFields: allMissing,
   }
